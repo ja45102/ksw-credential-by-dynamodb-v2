@@ -1,0 +1,858 @@
+package credential
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"log/slog"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/kms/apiv1/kmspb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/googleapis/gax-go/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+const (
+	testTable      = "credentials-test"
+	testKey        = "0192a159-6cc4-4995-be3b-fe4c2230bc2a"
+	testKMSKeyName = "projects/p/locations/global/keyRings/r/cryptoKeys/k"
+	testKeyVersion = testKMSKeyName + "/cryptoKeyVersions/1"
+	testPlaintext  = "s3cr3t-value"
+
+	lastAccessedOnlyExpression = "SET lastAccessedAt = :now"
+	itemExistsCondition        = "attribute_exists(#k)"
+	usageExpression            = "SET lastAccessedAt = :now, lastUsedAt = :now ADD usageCounter :one"
+	usageCondition             = "#en = :true"
+)
+
+var (
+	testIV               = []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	testCiphertextAndTag = append([]byte("ciphertext-bytes"), bytes.Repeat([]byte("T"), 16)...)
+	defaultCredential    = base64.StdEncoding.EncodeToString(append(slices.Clone(testIV), testCiphertextAndTag...))
+
+	errConditionalCheckFailed = &types.ConditionalCheckFailedException{Message: new("The conditional request failed")}
+	errThrottled              = &types.ProvisionedThroughputExceededException{Message: new("Throttled")}
+	// DynamoDB also returns a ValidationException for data problems, e.g. an
+	// item at the 400 KB size limit.
+	errValidation = errors.New("ValidationException: Item size has exceeded the maximum allowed size")
+)
+
+// --- fakes -----------------------------------------------------------------
+
+type response struct {
+	out *dynamodb.UpdateItemOutput
+	err error
+}
+
+// fakeDynamo returns a scripted GetItem result and scripted responses for
+// successive UpdateItem calls. An UpdateItem call past the end of updates
+// succeeds.
+type fakeDynamo struct {
+	item     map[string]types.AttributeValue
+	getErr   error
+	updates  []response
+	gets     []*dynamodb.GetItemInput
+	updateIn []*dynamodb.UpdateItemInput
+}
+
+func (f *fakeDynamo) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.gets = append(f.gets, in)
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return &dynamodb.GetItemOutput{Item: f.item}, nil
+}
+
+func (f *fakeDynamo) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	f.updateIn = append(f.updateIn, in)
+	if i := len(f.updateIn) - 1; i < len(f.updates) {
+		return f.updates[i].out, f.updates[i].err
+	}
+	return &dynamodb.UpdateItemOutput{}, nil
+}
+
+type fakeKMS struct {
+	resp     *kmspb.RawDecryptResponse
+	err      error
+	requests []*kmspb.RawDecryptRequest
+}
+
+func (f *fakeKMS) RawDecrypt(_ context.Context, req *kmspb.RawDecryptRequest, _ ...gax.CallOption) (*kmspb.RawDecryptResponse, error) {
+	f.requests = append(f.requests, req)
+	return f.resp, f.err
+}
+
+// --- builders ----------------------------------------------------------------
+
+type itemOption func(map[string]types.AttributeValue)
+
+func without(name string) itemOption {
+	return func(item map[string]types.AttributeValue) { delete(item, name) }
+}
+
+func with(name string, attr types.AttributeValue) itemOption {
+	return func(item map[string]types.AttributeValue) { item[name] = attr }
+}
+
+func disabled() itemOption {
+	return with("enabled", &types.AttributeValueMemberBOOL{Value: false})
+}
+
+func withCredential(credential string) itemOption {
+	return with("credential", &types.AttributeValueMemberS{Value: credential})
+}
+
+func withKeyVersion(keyVersion string) itemOption {
+	return with("keyVersion", &types.AttributeValueMemberS{Value: keyVersion})
+}
+
+func withFormatVersion(version string) itemOption {
+	return with("encryptionFormatVersion", &types.AttributeValueMemberN{Value: version})
+}
+
+// testItem builds an enabled, well-formed item, then applies opts.
+func testItem(opts ...itemOption) map[string]types.AttributeValue {
+	item := map[string]types.AttributeValue{
+		"key":                     &types.AttributeValueMemberS{Value: testKey},
+		"enabled":                 &types.AttributeValueMemberBOOL{Value: true},
+		"credential":              &types.AttributeValueMemberS{Value: defaultCredential},
+		"encryptionFormatVersion": &types.AttributeValueMemberN{Value: "1"},
+		"keyVersion":              &types.AttributeValueMemberS{Value: testKeyVersion},
+	}
+	for _, opt := range opts {
+		opt(item)
+	}
+	return item
+}
+
+func decryptResponse(plaintext []byte) *kmspb.RawDecryptResponse {
+	return &kmspb.RawDecryptResponse{
+		Plaintext:                                 plaintext,
+		PlaintextCrc32C:                           wrapperspb.Int64(crc32c(plaintext)),
+		VerifiedCiphertextCrc32C:                  true,
+		VerifiedInitializationVectorCrc32C:        true,
+		VerifiedAdditionalAuthenticatedDataCrc32C: true,
+	}
+}
+
+// newTestStore returns a store over fakes. Every UpdateItem request the test
+// sends is checked for matching placeholders when the test ends.
+func newTestStore(t *testing.T, item map[string]types.AttributeValue, allowed ...string) (*store, *fakeDynamo, *fakeKMS) {
+	t.Helper()
+	if len(allowed) == 0 {
+		allowed = []string{testKMSKeyName}
+	}
+	names, err := parseAllowedKMSKeyNames(strings.Join(allowed, ","))
+	if err != nil {
+		t.Fatalf("parseAllowedKMSKeyNames: %v", err)
+	}
+	dyn := &fakeDynamo{item: item}
+	k := &fakeKMS{resp: decryptResponse([]byte(testPlaintext))}
+	t.Cleanup(func() {
+		for _, in := range dyn.updateIn {
+			assertPlaceholdersMatch(t, in)
+		}
+	})
+	return &store{client: dyn, kmsClient: k, tableName: testTable, allowedKMSKeyNames: names}, dyn, k
+}
+
+// captureLogs routes slog's default logger into a buffer for the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// --- assertions --------------------------------------------------------------
+
+var (
+	valuePlaceholder = regexp.MustCompile(`:[A-Za-z0-9_]+`)
+	namePlaceholder  = regexp.MustCompile(`#[A-Za-z0-9_]+`)
+)
+
+// assertPlaceholdersMatch checks that a request defines exactly the
+// placeholders its expressions use. DynamoDB rejects any mismatch with a
+// ValidationException, which get only logs, and the fakes would never see it.
+func assertPlaceholdersMatch(t *testing.T, in *dynamodb.UpdateItemInput) {
+	t.Helper()
+	exprs := deref(in.UpdateExpression) + " " + deref(in.ConditionExpression)
+	check := func(re *regexp.Regexp, defined []string, what string) {
+		used := re.FindAllString(exprs, -1)
+		slices.Sort(used)
+		used = slices.Compact(used)
+		slices.Sort(defined)
+		if !slices.Equal(used, defined) {
+			t.Errorf("%s: expressions use %v, request defines %v", what, used, defined)
+		}
+	}
+	var values, names []string
+	for k := range in.ExpressionAttributeValues {
+		values = append(values, k)
+	}
+	for k := range in.ExpressionAttributeNames {
+		names = append(names, k)
+	}
+	check(valuePlaceholder, values, "ExpressionAttributeValues")
+	check(namePlaceholder, names, "ExpressionAttributeNames")
+	// DynamoDB also rejects a map that is passed but empty.
+	if in.ExpressionAttributeValues != nil && len(in.ExpressionAttributeValues) == 0 {
+		t.Error("ExpressionAttributeValues must not be passed empty")
+	}
+	if in.ExpressionAttributeNames != nil && len(in.ExpressionAttributeNames) == 0 {
+		t.Error("ExpressionAttributeNames must not be passed empty")
+	}
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func assertLastAccessedUpdate(t *testing.T, in *dynamodb.UpdateItemInput) {
+	t.Helper()
+	if got := deref(in.UpdateExpression); got != lastAccessedOnlyExpression {
+		t.Errorf("UpdateExpression = %q, want %q", got, lastAccessedOnlyExpression)
+	}
+	// Conditioned on the item existing, so an item deleted since the read
+	// isn't recreated.
+	if got := deref(in.ConditionExpression); got != itemExistsCondition {
+		t.Errorf("ConditionExpression = %q, want %q", got, itemExistsCondition)
+	}
+	if got := in.ExpressionAttributeNames["#k"]; got != "key" {
+		t.Errorf(`ExpressionAttributeNames["#k"] = %q, want "key"`, got)
+	}
+}
+
+func assertLastAccessedOnlyUpdate(t *testing.T, dyn *fakeDynamo) {
+	t.Helper()
+	if len(dyn.updateIn) != 1 {
+		t.Fatalf("expected 1 UpdateItem call, got %d", len(dyn.updateIn))
+	}
+	assertLastAccessedUpdate(t, dyn.updateIn[0])
+}
+
+func assertUsageUpdate(t *testing.T, in *dynamodb.UpdateItemInput) {
+	t.Helper()
+	if got := deref(in.UpdateExpression); got != usageExpression {
+		t.Errorf("UpdateExpression = %q, want %q", got, usageExpression)
+	}
+	if got := deref(in.ConditionExpression); got != usageCondition {
+		t.Errorf("ConditionExpression = %q, want %q", got, usageCondition)
+	}
+}
+
+// --- configuration -----------------------------------------------------------
+
+var envVars = []string{
+	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "TABLE_NAME",
+	"GCP_SERVICE_ACCOUNT_KEY", "ALLOWED_KMS_KEY_NAMES",
+}
+
+// setValidEnv sets every environment variable newStore reads to a valid value.
+func setValidEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+	t.Setenv("AWS_REGION", "ap-southeast-2")
+	t.Setenv("TABLE_NAME", testTable)
+	t.Setenv("GCP_SERVICE_ACCOUNT_KEY", testServiceAccountKey(t))
+	t.Setenv("ALLOWED_KMS_KEY_NAMES", testKMSKeyName)
+}
+
+// testServiceAccountKey returns a syntactically valid service account key
+// JSON. Building a KMS client from it makes no network call.
+func testServiceAccountKey(t *testing.T) string {
+	t.Helper()
+	pk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(pk)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	b, err := json.Marshal(map[string]string{
+		"type":           "service_account",
+		"project_id":     "p",
+		"private_key_id": "test",
+		"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"client_email":   "test@p.iam.gserviceaccount.com",
+		"client_id":      "1",
+		"token_uri":      "https://oauth2.googleapis.com/token",
+	})
+	if err != nil {
+		t.Fatalf("marshal service account key: %v", err)
+	}
+	return string(b)
+}
+
+func TestNewStoreSucceedsWithValidEnv(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("ALLOWED_KMS_KEY_NAMES", " "+testKMSKeyName+" , projects/p/locations/global/keyRings/r/cryptoKeys/other")
+
+	s, err := newStore(context.Background())
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	if s.tableName != testTable {
+		t.Errorf("tableName = %q, want %q", s.tableName, testTable)
+	}
+	if len(s.allowedKMSKeyNames) != 2 {
+		t.Errorf("allowedKMSKeyNames = %v, want 2 entries", s.allowedKMSKeyNames)
+	}
+}
+
+func TestNewStoreRequiresEveryEnvVar(t *testing.T) {
+	for _, name := range envVars {
+		t.Run(name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(name, "")
+			_, err := newStore(context.Background())
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("err = %v, want one naming %s", err, name)
+			}
+		})
+	}
+}
+
+func TestNewStoreRejectsServiceAccountKeyFilePath(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("GCP_SERVICE_ACCOUNT_KEY", "/path/to/service-account-key.json")
+	_, err := newStore(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "GCP_SERVICE_ACCOUNT_KEY") {
+		t.Fatalf("err = %v, want one naming GCP_SERVICE_ACCOUNT_KEY", err)
+	}
+}
+
+func TestParseAllowedKMSKeyNamesRejectsInvalid(t *testing.T) {
+	for name, value := range map[string]string{
+		"blank":            " ",
+		"key-version-name": testKeyVersion,
+		"key-ring-name":    "projects/p/locations/global/keyRings/r",
+		"trailing-slash":   testKMSKeyName + "/",
+		"empty-entry":      testKMSKeyName + ",",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseAllowedKMSKeyNames(value); err == nil || !strings.Contains(err.Error(), "ALLOWED_KMS_KEY_NAMES") {
+				t.Fatalf("err = %v, want one naming ALLOWED_KMS_KEY_NAMES", err)
+			}
+		})
+	}
+}
+
+func TestGetDefaultStoreCachesFailureUntilBackoffElapses(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("TABLE_NAME", "")
+
+	oldBackoff := storeRetryBackoff
+	t.Cleanup(func() {
+		storeMu.Lock()
+		defaultStore, storeErr, storeErrAt, storeRetryBackoff = nil, nil, time.Time{}, oldBackoff
+		storeMu.Unlock()
+	})
+	storeMu.Lock()
+	defaultStore, storeErr, storeErrAt, storeRetryBackoff = nil, nil, time.Time{}, 20*time.Millisecond
+	storeMu.Unlock()
+
+	ctx := context.Background()
+
+	if _, err := getDefaultStore(ctx); err == nil {
+		t.Fatalf("expected error with TABLE_NAME unset, got nil")
+	}
+
+	// TABLE_NAME is now valid, but a call inside the backoff window must
+	// still return the cached failure instead of retrying immediately.
+	t.Setenv("TABLE_NAME", testTable)
+	if _, err := getDefaultStore(ctx); err == nil {
+		t.Fatalf("expected cached error within backoff window, got nil")
+	}
+
+	// Once the backoff has elapsed, the next call must retry and succeed.
+	time.Sleep(30 * time.Millisecond)
+	s, err := getDefaultStore(ctx)
+	if err != nil {
+		t.Fatalf("getDefaultStore after backoff: %v", err)
+	}
+	if s == nil {
+		t.Fatal("expected a non-nil store after backoff elapses")
+	}
+}
+
+// --- get ---------------------------------------------------------------------
+
+func TestGetMissingItemReturnsNotFoundWithoutUpdate(t *testing.T) {
+	s, dyn, k := newTestStore(t, nil)
+
+	if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if len(dyn.updateIn) != 0 || len(k.requests) != 0 {
+		t.Errorf("expected no UpdateItem or RawDecrypt, got %d and %d", len(dyn.updateIn), len(k.requests))
+	}
+}
+
+func TestGetItemErrorPropagates(t *testing.T) {
+	boom := errors.New("throttled")
+	s, dyn, _ := newTestStore(t, nil)
+	dyn.getErr = boom
+
+	_, err := s.get(context.Background(), testKey)
+	if !errors.Is(err, boom) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want wrapped %v and not ErrNotFound", err, boom)
+	}
+	if len(dyn.updateIn) != 0 {
+		t.Errorf("expected no UpdateItem, got %d", len(dyn.updateIn))
+	}
+}
+
+var unusableItems = map[string]map[string]types.AttributeValue{
+	"disabled":                   testItem(disabled()),
+	"enabled-without-credential": testItem(without("credential")),
+}
+
+func TestGetUnusableItemUpdatesLastAccessedOnly(t *testing.T) {
+	for name, item := range unusableItems {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, item)
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
+
+func TestGetEnabledItemIsDecryptedAndUsageCounted(t *testing.T) {
+	s, dyn, k := newTestStore(t, testItem())
+
+	got, err := s.get(context.Background(), testKey)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got != testPlaintext {
+		t.Errorf("credential = %q, want %q", got, testPlaintext)
+	}
+
+	if len(dyn.gets) != 1 {
+		t.Fatalf("expected 1 GetItem call, got %d", len(dyn.gets))
+	}
+	if in := dyn.gets[0]; deref(in.TableName) != testTable || in.ConsistentRead == nil || !*in.ConsistentRead {
+		t.Errorf("GetItem must be a consistent read of %s, got table %q ConsistentRead %v", testTable, deref(in.TableName), in.ConsistentRead)
+	}
+
+	if len(k.requests) != 1 {
+		t.Fatalf("expected 1 RawDecrypt call, got %d", len(k.requests))
+	}
+	req := k.requests[0]
+	aad := []byte(testKey)
+	switch {
+	case req.GetName() != testKeyVersion:
+		t.Errorf("Name = %q, want %q", req.GetName(), testKeyVersion)
+	case !bytes.Equal(req.GetCiphertext(), testCiphertextAndTag):
+		t.Errorf("Ciphertext = %q, want %q", req.GetCiphertext(), testCiphertextAndTag)
+	case req.GetCiphertextCrc32C().GetValue() != crc32c(testCiphertextAndTag):
+		t.Error("CiphertextCrc32C mismatch")
+	case !bytes.Equal(req.GetInitializationVector(), testIV):
+		t.Errorf("InitializationVector = %v, want %v", req.GetInitializationVector(), testIV)
+	case req.GetInitializationVectorCrc32C().GetValue() != crc32c(testIV):
+		t.Error("InitializationVectorCrc32C mismatch")
+	case !bytes.Equal(req.GetAdditionalAuthenticatedData(), aad):
+		t.Errorf("AdditionalAuthenticatedData = %q, want %q", req.GetAdditionalAuthenticatedData(), aad)
+	case req.GetAdditionalAuthenticatedDataCrc32C().GetValue() != crc32c(aad):
+		t.Error("AdditionalAuthenticatedDataCrc32C mismatch")
+	case req.GetTagLength() != 16:
+		t.Errorf("TagLength = %d, want 16", req.GetTagLength())
+	}
+
+	if len(dyn.updateIn) != 1 {
+		t.Fatalf("expected 1 UpdateItem call, got %d", len(dyn.updateIn))
+	}
+	in := dyn.updateIn[0]
+	assertUsageUpdate(t, in)
+	if v, ok := in.ExpressionAttributeValues[":true"].(*types.AttributeValueMemberBOOL); !ok || !v.Value {
+		t.Errorf(":true = %#v, want BOOL true", in.ExpressionAttributeValues[":true"])
+	}
+	if v, ok := in.ExpressionAttributeValues[":one"].(*types.AttributeValueMemberN); !ok || v.Value != "1" {
+		t.Errorf(":one = %#v, want N 1", in.ExpressionAttributeValues[":one"])
+	}
+}
+
+func TestGetInvalidItemReturnsDecryptionErrorWithoutKMSCallOrUsageCount(t *testing.T) {
+	for name, item := range map[string]map[string]types.AttributeValue{
+		"missing-format-version":     testItem(without("encryptionFormatVersion")),
+		"unsupported-format-version": testItem(withFormatVersion("2")),
+		"missing-key-version":        testItem(without("keyVersion")),
+		"empty-key-version":          testItem(withKeyVersion("")),
+		"invalid-base64":             testItem(withCredential("not base64!")),
+		"wrapped-base64":             testItem(withCredential(defaultCredential[:20] + "\n" + defaultCredential[20:])),
+		"too-short":                  testItem(withCredential(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 27)))),
+		"empty-credential":           testItem(withCredential("")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, item)
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
+
+func TestGetBadDecryptResponseReturnsDecryptionErrorWithoutUsageCount(t *testing.T) {
+	notVerified := decryptResponse([]byte(testPlaintext))
+	notVerified.VerifiedAdditionalAuthenticatedDataCrc32C = false
+	crcMismatch := decryptResponse([]byte(testPlaintext))
+	crcMismatch.PlaintextCrc32C = wrapperspb.Int64(12345)
+	crcMissing := decryptResponse([]byte(testPlaintext))
+	crcMissing.PlaintextCrc32C = nil
+
+	for name, resp := range map[string]*kmspb.RawDecryptResponse{
+		"request-not-verified":   notVerified,
+		"plaintext-crc-mismatch": crcMismatch,
+		"plaintext-crc-missing":  crcMissing,
+		"plaintext-not-utf8":     decryptResponse([]byte("\xff\xfe not utf-8")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, testItem())
+			k.resp = resp
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
+
+func TestGetKMSErrorPropagatesWithoutUsageCount(t *testing.T) {
+	s, dyn, k := newTestStore(t, testItem())
+	k.resp, k.err = nil, status.Error(codes.InvalidArgument, "Decryption failed")
+
+	_, err := s.get(context.Background(), testKey)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err = %v, want the KMS InvalidArgument error", err)
+	}
+	if errors.Is(err, ErrDecryption) || errors.Is(err, ErrNotFound) {
+		t.Errorf("a KMS error must be returned as it is, got %v", err)
+	}
+	assertLastAccessedOnlyUpdate(t, dyn)
+}
+
+func TestGetFailedLastAccessedUpdateDoesNotHideDecryptionError(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, k := newTestStore(t, testItem())
+	k.resp, k.err = nil, status.Error(codes.PermissionDenied, "Permission denied")
+	dyn.updates = []response{{err: errThrottled}}
+
+	if _, err := s.get(context.Background(), testKey); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("err = %v, want the KMS PermissionDenied error", err)
+	}
+	assertLastAccessedOnlyUpdate(t, dyn)
+	if out := logs.String(); !strings.Contains(out, "failed to update lastAccessedAt") ||
+		!strings.Contains(out, `reason="after a decryption failure"`) {
+		t.Errorf("expected a lastAccessedAt warning after a decryption failure, got logs:\n%s", out)
+	}
+}
+
+func TestGetItemDeletedBeforeDecryptionFailureIsNotRecreated(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, k := newTestStore(t, testItem())
+	k.resp, k.err = nil, status.Error(codes.InvalidArgument, "Decryption failed")
+	dyn.updates = []response{{err: errConditionalCheckFailed}}
+
+	if _, err := s.get(context.Background(), testKey); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err = %v, want the KMS InvalidArgument error", err)
+	}
+	assertLastAccessedOnlyUpdate(t, dyn)
+	if out := logs.String(); out != "" {
+		t.Errorf("expected no logs, got:\n%s", out)
+	}
+}
+
+func TestGetFailedUsageUpdateStillReturnsCredential(t *testing.T) {
+	for name, updateErr := range map[string]error{
+		"throttled":            errThrottled,
+		"validation-exception": errValidation,
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			s, dyn, _ := newTestStore(t, testItem())
+			dyn.updates = []response{{err: updateErr}}
+
+			got, err := s.get(context.Background(), testKey)
+			if err != nil || got != testPlaintext {
+				t.Fatalf("get = %q, %v; want %q, nil", got, err, testPlaintext)
+			}
+			// Only the usage update ran: a failed usage update doesn't fall
+			// through to a lastAccessedAt update.
+			if len(dyn.updateIn) != 1 {
+				t.Fatalf("expected 1 UpdateItem call, got %d", len(dyn.updateIn))
+			}
+			assertUsageUpdate(t, dyn.updateIn[0])
+			if !strings.Contains(logs.String(), "failed to update usage") {
+				t.Errorf("expected a usage warning, got logs:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestGetItemDisabledAfterReadReturnsNotFoundWithoutUsageCount(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, _ := newTestStore(t, testItem())
+	dyn.updates = []response{{err: errConditionalCheckFailed}, {out: &dynamodb.UpdateItemOutput{}}}
+
+	if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if len(dyn.updateIn) != 2 {
+		t.Fatalf("expected 2 UpdateItem calls, got %d", len(dyn.updateIn))
+	}
+	assertUsageUpdate(t, dyn.updateIn[0])
+	assertLastAccessedUpdate(t, dyn.updateIn[1])
+	// A disabled item is expected, not a failure.
+	if out := logs.String(); out != "" {
+		t.Errorf("expected no logs, got:\n%s", out)
+	}
+}
+
+func TestGetItemDeletedAfterReadReturnsNotFoundWithoutRecreatingIt(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, _ := newTestStore(t, testItem())
+	// Both updates fail their conditions, as they would for a deleted item.
+	dyn.updates = []response{{err: errConditionalCheckFailed}, {err: errConditionalCheckFailed}}
+
+	if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if len(dyn.updateIn) != 2 {
+		t.Fatalf("expected 2 UpdateItem calls, got %d", len(dyn.updateIn))
+	}
+	assertUsageUpdate(t, dyn.updateIn[0])
+	assertLastAccessedUpdate(t, dyn.updateIn[1])
+	if out := logs.String(); out != "" {
+		t.Errorf("expected no logs, got:\n%s", out)
+	}
+}
+
+func TestGetItemDisabledAfterReadWithFailedLastAccessedUpdateReturnsNotFound(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, _ := newTestStore(t, testItem())
+	dyn.updates = []response{{err: errConditionalCheckFailed}, {err: errThrottled}}
+
+	if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if len(dyn.updateIn) != 2 {
+		t.Fatalf("expected 2 UpdateItem calls, got %d", len(dyn.updateIn))
+	}
+	if out := logs.String(); !strings.Contains(out, "failed to update lastAccessedAt") ||
+		!strings.Contains(out, `reason="for an item disabled or deleted during the call"`) {
+		t.Errorf("expected a lastAccessedAt warning for an item disabled during the call, got logs:\n%s", out)
+	}
+}
+
+func TestGetUnusableItemDeletedAfterReadReturnsNotFoundWithoutLogging(t *testing.T) {
+	for name, item := range unusableItems {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			s, dyn, _ := newTestStore(t, item)
+			dyn.updates = []response{{err: errConditionalCheckFailed}}
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+			if out := logs.String(); out != "" {
+				t.Errorf("expected no logs, got:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestGetFailedLastAccessedUpdateOnUnusableItemStillReturnsNotFound(t *testing.T) {
+	for name, item := range unusableItems {
+		for errName, updateErr := range map[string]error{"throttled": errThrottled, "validation-exception": errValidation} {
+			t.Run(name+"/"+errName, func(t *testing.T) {
+				logs := captureLogs(t)
+				s, dyn, _ := newTestStore(t, item)
+				dyn.updates = []response{{err: updateErr}}
+
+				if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("err = %v, want ErrNotFound", err)
+				}
+				assertLastAccessedOnlyUpdate(t, dyn)
+				if out := logs.String(); !strings.Contains(out, "failed to update lastAccessedAt") ||
+					!strings.Contains(out, "key="+testKey) ||
+					!strings.Contains(out, `reason="for a disabled item or one without a credential"`) {
+					t.Errorf("expected a lastAccessedAt warning for a disabled item, got logs:\n%s", out)
+				}
+			})
+		}
+	}
+}
+
+func TestGetAllowedKMSKeyVersionIsDecrypted(t *testing.T) {
+	keyVersion := testKMSKeyName + "/cryptoKeyVersions/7"
+	s, _, k := newTestStore(t, testItem(withKeyVersion(keyVersion)),
+		"projects/p/locations/global/keyRings/r/cryptoKeys/other", testKMSKeyName)
+
+	got, err := s.get(context.Background(), testKey)
+	if err != nil || got != testPlaintext {
+		t.Fatalf("get = %q, %v; want %q, nil", got, err, testPlaintext)
+	}
+	if name := k.requests[0].GetName(); name != keyVersion {
+		t.Errorf("RawDecrypt Name = %q, want %q", name, keyVersion)
+	}
+}
+
+func TestGetKeyVersionOutsideAllowedKeysReturnsDecryptionErrorWithoutKMSCall(t *testing.T) {
+	for name, keyVersion := range map[string]string{
+		"another-project":          "projects/attacker/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+		"key-sharing-the-prefix":   testKMSKeyName + "2/cryptoKeyVersions/1",
+		"key-name-without-version": testKMSKeyName,
+		"nested-under-allowed-key": testKMSKeyName + "/cryptoKeyVersions/1/cryptoKeyVersions/2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, testItem(withKeyVersion(keyVersion)))
+
+			_, err := s.get(context.Background(), testKey)
+			if !errors.Is(err, ErrDecryption) || !strings.Contains(err.Error(), "is not a version of an allowed KMS key") {
+				t.Fatalf("err = %v, want ErrDecryption for a disallowed key", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
+
+// malformedItems are malformed in a way get detects before calling KMS.
+var malformedItems = map[string]map[string]types.AttributeValue{
+	"enabled-as-string":          testItem(with("enabled", &types.AttributeValueMemberS{Value: "true"})),
+	"credential-as-binary":       testItem(with("credential", &types.AttributeValueMemberB{Value: []byte("raw bytes")})),
+	"key-version-as-string-set":  testItem(with("keyVersion", &types.AttributeValueMemberSS{Value: []string{testKeyVersion}})),
+	"unsupported-format-version": testItem(withFormatVersion("2")),
+	"invalid-base64":             testItem(withCredential("not base64!")),
+	"disallowed-key-version":     testItem(withKeyVersion("projects/attacker/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1")),
+}
+
+func TestGetMalformedItemDeletedAfterReadIsNotRecreatedOrLogged(t *testing.T) {
+	for name, item := range malformedItems {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			s, dyn, k := newTestStore(t, item)
+			dyn.updates = []response{{err: errConditionalCheckFailed}}
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+			if out := logs.String(); out != "" {
+				t.Errorf("expected no logs, got:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestGetFailedLastAccessedUpdateForMalformedItemIsLoggedAsMalformed(t *testing.T) {
+	for name, item := range malformedItems {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			s, dyn, k := newTestStore(t, item)
+			dyn.updates = []response{{err: errThrottled}}
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+			out := logs.String()
+			if !strings.Contains(out, "failed to update lastAccessedAt") || !strings.Contains(out, `reason="for a malformed item"`) {
+				t.Errorf("expected a lastAccessedAt warning for a malformed item, got logs:\n%s", out)
+			}
+			if strings.Contains(out, "after a decryption failure") {
+				t.Errorf("a malformed item must not be logged as a decryption failure, got logs:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestGetAttributeWithWrongTypeReturnsDecryptionError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		item      map[string]types.AttributeValue
+		attribute string
+	}{
+		"enabled-as-string":         {testItem(with("enabled", &types.AttributeValueMemberS{Value: "true"})), "enabled"},
+		"credential-as-binary":      {testItem(with("credential", &types.AttributeValueMemberB{Value: []byte("raw bytes")})), "credential"},
+		"format-version-as-string":  {testItem(with("encryptionFormatVersion", &types.AttributeValueMemberS{Value: "1"})), "encryptionFormatVersion"},
+		"key-version-as-string-set": {testItem(with("keyVersion", &types.AttributeValueMemberSS{Value: []string{testKeyVersion}})), "keyVersion"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, tc.item)
+
+			_, err := s.get(context.Background(), testKey)
+			want := "attribute " + tc.attribute + " for key " + testKey + " has DynamoDB type"
+			if !errors.Is(err, ErrDecryption) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want ErrDecryption containing %q", err, want)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
+
+func TestGetNullOrUnreadAttributeCountsAsAbsent(t *testing.T) {
+	for name, item := range map[string]map[string]types.AttributeValue{
+		"enabled-null":    testItem(with("enabled", &types.AttributeValueMemberNULL{Value: true})),
+		"credential-null": testItem(with("credential", &types.AttributeValueMemberNULL{Value: true})),
+		// A disabled item's credential isn't read, so its type doesn't matter.
+		"disabled-with-binary-credential": testItem(disabled(), with("credential", &types.AttributeValueMemberB{Value: []byte("raw bytes")})),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, item)
+
+			if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertLastAccessedOnlyUpdate(t, dyn)
+		})
+	}
+}
