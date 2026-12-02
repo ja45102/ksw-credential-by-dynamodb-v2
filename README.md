@@ -152,6 +152,26 @@ Because the `key` is the AAD, each ciphertext is tied to the item it was encrypt
 - Copying a credential to a new item, or changing an item's `key`, requires encrypting it again with the new
   `key`. This stops one item's ciphertext from being moved into another item and decrypting there.
 
+### Checking an item before writing it
+
+A program that writes or migrates items can check that an item decrypts, before it stores it, with
+`credential.DecryptItem`:
+
+```go
+plaintext, err := credential.DecryptItem(ctx, key, item) // item is a map[string]types.AttributeValue
+```
+
+`DecryptItem` makes the same checks as `Get` and decrypts with Cloud KMS, but doesn't read or write the table, so
+it records no access and counts no use. Programs that read credentials should call `Get`, so that every use is
+counted.
+
+- The item's `key` attribute must be an S equal to `key`, because `key` is the AAD. Otherwise it returns
+  `ErrDecryption`.
+- It returns `ErrNotFound` for a disabled item or one without a credential, `ErrDecryption` for a malformed item or
+  a `keyVersion` outside `ALLOWED_KMS_KEY_NAMES`, and Cloud KMS errors wrapped as they are, as `Get` does.
+- It uses the same clients and environment variables as `Get`, including `TABLE_NAME`, although it doesn't use the
+  table. The service account needs decrypt on the key.
+
 ## Test
 
 ```sh

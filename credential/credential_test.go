@@ -856,3 +856,137 @@ func TestGetNullOrUnreadAttributeCountsAsAbsent(t *testing.T) {
 		})
 	}
 }
+
+// --- decryptItem -------------------------------------------------------------
+
+// assertTableUntouched checks that decryptItem neither read nor wrote the table.
+func assertTableUntouched(t *testing.T, dyn *fakeDynamo) {
+	t.Helper()
+	if len(dyn.gets) != 0 || len(dyn.updateIn) != 0 {
+		t.Errorf("expected no GetItem or UpdateItem, got %d and %d", len(dyn.gets), len(dyn.updateIn))
+	}
+}
+
+func TestDecryptItemDecryptsWithoutTouchingTable(t *testing.T) {
+	s, dyn, k := newTestStore(t, nil)
+
+	got, err := s.decryptItem(context.Background(), testKey, testItem())
+	if err != nil || got != testPlaintext {
+		t.Fatalf("decryptItem = %q, %v; want %q, nil", got, err, testPlaintext)
+	}
+	if len(k.requests) != 1 {
+		t.Fatalf("expected 1 RawDecrypt call, got %d", len(k.requests))
+	}
+	req := k.requests[0]
+	if req.GetName() != testKeyVersion || !bytes.Equal(req.GetAdditionalAuthenticatedData(), []byte(testKey)) ||
+		!bytes.Equal(req.GetInitializationVector(), testIV) || !bytes.Equal(req.GetCiphertext(), testCiphertextAndTag) {
+		t.Errorf("unexpected RawDecrypt request: %v", req)
+	}
+	assertTableUntouched(t, dyn)
+}
+
+func TestDecryptItemUnusableItemReturnsNotFoundWithoutKMSCall(t *testing.T) {
+	cases := map[string]map[string]types.AttributeValue{
+		"enabled-null":                    testItem(with("enabled", &types.AttributeValueMemberNULL{Value: true})),
+		"credential-null":                 testItem(with("credential", &types.AttributeValueMemberNULL{Value: true})),
+		"disabled-with-binary-credential": testItem(disabled(), with("credential", &types.AttributeValueMemberB{Value: []byte("raw bytes")})),
+	}
+	for name, item := range unusableItems {
+		cases[name] = item
+	}
+	for name, item := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, nil)
+
+			if _, err := s.decryptItem(context.Background(), testKey, item); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertTableUntouched(t, dyn)
+		})
+	}
+}
+
+func TestDecryptItemMalformedItemReturnsDecryptionErrorWithoutKMSCall(t *testing.T) {
+	cases := map[string]map[string]types.AttributeValue{
+		"missing-key":            testItem(without("key")),
+		"different-key":          testItem(with("key", &types.AttributeValueMemberS{Value: "another-key"})),
+		"key-as-number":          testItem(with("key", &types.AttributeValueMemberN{Value: "1"})),
+		"missing-format-version": testItem(without("encryptionFormatVersion")),
+		"missing-key-version":    testItem(without("keyVersion")),
+		"too-short":              testItem(withCredential(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 27)))),
+		"empty-credential":       testItem(withCredential("")),
+		"format-version-as-string": testItem(with("encryptionFormatVersion",
+			&types.AttributeValueMemberS{Value: "1"})),
+	}
+	for name, item := range malformedItems {
+		cases[name] = item
+	}
+	for name, item := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, nil)
+
+			if _, err := s.decryptItem(context.Background(), testKey, item); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			if len(k.requests) != 0 {
+				t.Errorf("expected no RawDecrypt, got %d", len(k.requests))
+			}
+			assertTableUntouched(t, dyn)
+		})
+	}
+}
+
+func TestDecryptItemBadDecryptResponseReturnsDecryptionError(t *testing.T) {
+	notVerified := decryptResponse([]byte(testPlaintext))
+	notVerified.VerifiedCiphertextCrc32C = false
+	crcMismatch := decryptResponse([]byte(testPlaintext))
+	crcMismatch.PlaintextCrc32C = wrapperspb.Int64(12345)
+
+	for name, resp := range map[string]*kmspb.RawDecryptResponse{
+		"request-not-verified":   notVerified,
+		"plaintext-crc-mismatch": crcMismatch,
+		"plaintext-not-utf8":     decryptResponse([]byte("\xff\xfe not utf-8")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k := newTestStore(t, nil)
+			k.resp = resp
+
+			if _, err := s.decryptItem(context.Background(), testKey, testItem()); !errors.Is(err, ErrDecryption) {
+				t.Fatalf("err = %v, want ErrDecryption", err)
+			}
+			assertTableUntouched(t, dyn)
+		})
+	}
+}
+
+func TestDecryptItemKMSErrorPropagates(t *testing.T) {
+	s, dyn, k := newTestStore(t, nil)
+	k.resp, k.err = nil, status.Error(codes.InvalidArgument, "Decryption failed")
+
+	_, err := s.decryptItem(context.Background(), testKey, testItem())
+	if status.Code(err) != codes.InvalidArgument || errors.Is(err, ErrDecryption) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want the KMS InvalidArgument error as it is", err)
+	}
+	assertTableUntouched(t, dyn)
+}
+
+func TestDecryptItemRequiresConfiguration(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("ALLOWED_KMS_KEY_NAMES", "")
+	t.Cleanup(func() {
+		storeMu.Lock()
+		defaultStore, storeErr, storeErrAt = nil, nil, time.Time{}
+		storeMu.Unlock()
+	})
+	storeMu.Lock()
+	defaultStore, storeErr, storeErrAt = nil, nil, time.Time{}
+	storeMu.Unlock()
+
+	_, err := DecryptItem(context.Background(), testKey, testItem())
+	if err == nil || !strings.Contains(err.Error(), "ALLOWED_KMS_KEY_NAMES") {
+		t.Fatalf("err = %v, want one naming ALLOWED_KMS_KEY_NAMES", err)
+	}
+}

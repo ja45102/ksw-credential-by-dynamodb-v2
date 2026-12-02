@@ -42,7 +42,7 @@ import (
 )
 
 // version is the semantic version of this library.
-const version = "1.0.0"
+const version = "1.1.0"
 
 // timeLayout is RFC3339 with millisecond precision, in UTC.
 const timeLayout = "2006-01-02T15:04:05.000Z07:00"
@@ -132,6 +132,30 @@ func Get(ctx context.Context, key string) (string, error) {
 		return "", err
 	}
 	return s.get(ctx, key)
+}
+
+// DecryptItem decrypts the credential in item, a credential item as DynamoDB
+// represents it, with the same checks Get makes, but without reading or
+// writing the table: it doesn't record the access or count a use. It's meant
+// for programs that write or migrate items, to check that an item decrypts
+// before it's stored. Programs that read credentials should call Get, so every
+// use is counted.
+//
+// item must hold key as its S attribute "key", because key is the additional
+// authenticated data: an item stored under a different key couldn't be
+// decrypted there. DecryptItem returns ErrNotFound if the item is disabled or
+// has no credential, ErrDecryption if it's malformed, holds a different key,
+// fails an integrity check or its keyVersion isn't a version of a key in
+// ALLOWED_KMS_KEY_NAMES, and Cloud KMS errors wrapped as they are.
+//
+// It shares Get's clients and configuration, so it needs the same environment
+// variables, TABLE_NAME included, although it doesn't use the table.
+func DecryptItem(ctx context.Context, key string, item map[string]types.AttributeValue) (string, error) {
+	s, err := getDefaultStore(ctx)
+	if err != nil {
+		return "", err
+	}
+	return s.decryptItem(ctx, key, item)
 }
 
 // getDefaultStore returns the shared store, building it on first use. Unlike
@@ -327,6 +351,39 @@ func (s *store) get(ctx context.Context, key string) (string, error) {
 	slog.WarnContext(ctx, "credential: failed to update usage, returning the credential anyway",
 		"key", key, "error", err)
 	return plaintext, nil
+}
+
+// decryptItem checks and decrypts item's credential without touching the
+// table. It makes get's checks in the same order. See DecryptItem.
+func (s *store) decryptItem(ctx context.Context, key string, item map[string]types.AttributeValue) (string, error) {
+	itemKey, hasKey, err := stringAttribute(key, item, "key")
+	if err != nil {
+		return "", err
+	}
+	if !hasKey || itemKey != key {
+		return "", fmt.Errorf("%w: the item's key attribute is not %s", ErrDecryption, key)
+	}
+
+	enabled, _, err := boolAttribute(key, item, "enabled")
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", ErrNotFound
+	}
+	credential, hasCredential, err := stringAttribute(key, item, "credential")
+	if err != nil {
+		return "", err
+	}
+	if !hasCredential {
+		return "", ErrNotFound
+	}
+
+	req, err := s.buildRawDecryptRequest(key, item, credential)
+	if err != nil {
+		return "", err
+	}
+	return s.decrypt(ctx, key, req)
 }
 
 // touch updates lastAccessedAt. The update is conditioned on the item
