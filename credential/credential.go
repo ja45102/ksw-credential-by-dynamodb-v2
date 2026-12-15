@@ -12,6 +12,12 @@
 // Each read is also a "touch": it records the access time and, when an enabled
 // credential is decrypted, also records the last-used time and increments a
 // usage counter.
+//
+// When the DECRYPT_CACHE_TTL_SECONDS environment variable is set, a credential
+// decrypted by Cloud KMS is kept in the process's memory and reused, without
+// calling KMS, for up to that many seconds. Every Get still reads the item,
+// checks it and records the access and use, and Result.FromCache tells the
+// caller whether the credential came from the cache or from KMS.
 package credential
 
 import (
@@ -22,8 +28,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log/slog"
+	"math"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +50,13 @@ import (
 )
 
 // version is the semantic version of this library.
-const version = "1.1.0"
+const version = "1.2.0"
+
+// maxDecryptCacheTTLSeconds is the longest DECRYPT_CACHE_TTL_SECONDS accepted.
+// A disabled KMS key version, or a revoked decrypt permission, can go unnoticed
+// for up to the TTL in a process that holds a cached credential, so it's kept
+// short.
+const maxDecryptCacheTTLSeconds = 600
 
 // timeLayout is RFC3339 with millisecond precision, in UTC.
 const timeLayout = "2006-01-02T15:04:05.000Z07:00"
@@ -78,6 +92,60 @@ var ErrNotFound = errors.New("credential not found")
 // KMS itself are wrapped as they are, not as ErrDecryption.
 var ErrDecryption = errors.New("credential decryption failed")
 
+// Result is what Get returns for a credential it can return.
+type Result struct {
+	// Plaintext is the decrypted credential. It's empty when Get returns an
+	// error.
+	Plaintext string
+	// FromCache is true only when Plaintext was taken from the decrypt cache
+	// without calling Cloud KMS. It's false when KMS decrypted the credential,
+	// whenever the cache is off, and whenever Get returns an error.
+	FromCache bool
+}
+
+// clockReading holds both clocks the decrypt cache measures its TTL with. mono
+// (monotonic) isn't changed by setting the system clock, but on Linux and
+// macOS it stops while the machine is suspended. wall keeps counting through a
+// suspend, but can be set back. A cache entry expires as soon as either clock
+// says the TTL has passed, so neither a suspend nor setting the clock back can
+// make it outlive the TTL.
+//
+// A paused VM is different: both of its clocks can stop during the pause, and
+// its wall clock stays behind after it resumes until it's resynced (e.g. by
+// NTP or the guest agent). Until then, an entry can outlive the TTL by up to
+// the length of the pause.
+type clockReading struct {
+	mono time.Duration
+	wall time.Time
+}
+
+// processStart is the origin of clockReading.mono.
+var processStart = time.Now()
+
+// readClocks reads both clocks. A var so tests can move the clocks separately.
+var readClocks = func() clockReading {
+	now := time.Now()
+	return clockReading{
+		mono: now.Sub(processStart), // uses the monotonic readings
+		wall: now.Round(0),          // strips the monotonic reading
+	}
+}
+
+// cacheEntry is a credential decrypted by Cloud KMS, with the item's
+// keyVersion and credential (the base64 ciphertext) it was decrypted from, and
+// when it expires on each clock.
+type cacheEntry struct {
+	keyVersion string
+	credential string
+	plaintext  string
+	monoExpiry time.Duration
+	wallExpiry time.Time
+}
+
+func (e cacheEntry) expired(now clockReading) bool {
+	return now.mono >= e.monoExpiry || !now.wall.Before(e.wallExpiry)
+}
+
 // dynamoAPI is the subset of the DynamoDB client used by store. It lets tests
 // inject a fake; the concrete *dynamodb.Client satisfies it.
 type dynamoAPI interface {
@@ -99,6 +167,13 @@ type store struct {
 	// allowedKMSKeyNames holds the CryptoKeys whose versions may decrypt
 	// credentials.
 	allowedKMSKeyNames map[string]struct{}
+
+	// decryptCacheTTL is how long a credential decrypted by KMS is reused; 0
+	// turns the cache off. decryptCache maps a key to its entry, and is held
+	// only in this store's memory.
+	decryptCacheTTL time.Duration
+	cacheMu         sync.Mutex
+	decryptCache    map[string]cacheEntry
 }
 
 var (
@@ -115,21 +190,24 @@ var (
 // Get looks up the credential for key and decrypts it with Cloud KMS. It
 // returns the plaintext only when the item is enabled and has a credential;
 // otherwise it returns ErrNotFound. A credential that can't be decrypted is
-// reported as ErrDecryption, or as the Cloud KMS error.
+// reported as ErrDecryption, or as the Cloud KMS error. Result.FromCache
+// reports whether the plaintext came from the decrypt cache instead of KMS.
 //
 // The item is read with a strongly consistent read. Each call sets
-// lastAccessedAt to the current time; when the credential is decrypted and the
-// item is still enabled, it also sets lastUsedAt and increments usageCounter.
+// lastAccessedAt to the current time; when the credential is decrypted (or
+// taken from the cache) and the item is still enabled, it also sets lastUsedAt
+// and increments usageCounter.
 //
 // The clients are built once, on the first successful call, from the
 // AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, TABLE_NAME,
-// GCP_SERVICE_ACCOUNT_KEY, and ALLOWED_KMS_KEY_NAMES environment variables;
-// Get returns an error if any of them is unset or invalid. A failed build is
-// cached for storeRetryBackoff before a later call retries it.
-func Get(ctx context.Context, key string) (string, error) {
+// GCP_SERVICE_ACCOUNT_KEY, and ALLOWED_KMS_KEY_NAMES environment variables,
+// and the optional DECRYPT_CACHE_TTL_SECONDS; Get returns an error if any of
+// them is unset (except the optional one) or invalid. A failed build is cached
+// for storeRetryBackoff before a later call retries it.
+func Get(ctx context.Context, key string) (Result, error) {
 	s, err := getDefaultStore(ctx)
 	if err != nil {
-		return "", err
+		return Result{}, err
 	}
 	return s.get(ctx, key)
 }
@@ -149,7 +227,8 @@ func Get(ctx context.Context, key string) (string, error) {
 // ALLOWED_KMS_KEY_NAMES, and Cloud KMS errors wrapped as they are.
 //
 // It shares Get's clients and configuration, so it needs the same environment
-// variables, TABLE_NAME included, although it doesn't use the table.
+// variables, TABLE_NAME included, although it doesn't use the table. It
+// always calls Cloud KMS: it neither uses nor fills the decrypt cache.
 func DecryptItem(ctx context.Context, key string, item map[string]types.AttributeValue) (string, error) {
 	s, err := getDefaultStore(ctx)
 	if err != nil {
@@ -186,8 +265,10 @@ func getDefaultStore(ctx context.Context) (*store, error) {
 // AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, TABLE_NAME (the
 // DynamoDB table to read from), GCP_SERVICE_ACCOUNT_KEY (the Google Cloud
 // service account key JSON itself, not a file path), and ALLOWED_KMS_KEY_NAMES
-// (comma-separated CryptoKey resource names). It returns an error, without
-// building any client, if any of them is unset or invalid.
+// (comma-separated CryptoKey resource names), and the optional
+// DECRYPT_CACHE_TTL_SECONDS (see parseDecryptCacheTTL). It returns an error,
+// without building any client, if any of them is unset (except the optional
+// one) or invalid.
 func newStore(ctx context.Context) (*store, error) {
 	accessKeyID := os.Getenv("AWS_ACCESS_KEY_ID")
 	secretAccessKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
@@ -212,6 +293,10 @@ func newStore(ctx context.Context) (*store, error) {
 	}
 
 	allowed, err := parseAllowedKMSKeyNames(allowedKeyNames)
+	if err != nil {
+		return nil, err
+	}
+	cacheTTL, err := parseDecryptCacheTTL(os.Getenv("DECRYPT_CACHE_TTL_SECONDS"))
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +325,25 @@ func newStore(ctx context.Context) (*store, error) {
 		kmsClient:          kmsClient,
 		tableName:          table,
 		allowedKMSKeyNames: allowed,
+		decryptCacheTTL:    cacheTTL,
 	}, nil
+}
+
+// parseDecryptCacheTTL parses DECRYPT_CACHE_TTL_SECONDS. Empty (unset) turns
+// the cache off and returns 0. Otherwise it must be a number of seconds,
+// greater than 0 and at most maxDecryptCacheTTLSeconds.
+func parseDecryptCacheTTL(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, nil
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	// Also rejects NaN (every comparison with it is false) and +Inf.
+	if err != nil || !(seconds > 0 && seconds <= maxDecryptCacheTTLSeconds) {
+		return 0, fmt.Errorf("DECRYPT_CACHE_TTL_SECONDS must be a number of seconds greater than 0 and at most %d (got %q)",
+			maxDecryptCacheTTLSeconds, s)
+	}
+	// Round up, so a TTL under a nanosecond still caches rather than being 0.
+	return time.Duration(math.Ceil(seconds * float64(time.Second))), nil
 }
 
 // parseAllowedKMSKeyNames parses a comma-separated list of CryptoKey resource
@@ -265,7 +368,7 @@ func parseAllowedKMSKeyNames(s string) (map[string]struct{}, error) {
 }
 
 // get fetches and decrypts the credential identified by key. See Get.
-func (s *store) get(ctx context.Context, key string) (string, error) {
+func (s *store) get(ctx context.Context, key string) (Result, error) {
 	out, err := s.client.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: aws.String(s.tableName),
 		Key:       keyAttr(key),
@@ -274,18 +377,20 @@ func (s *store) get(ctx context.Context, key string) (string, error) {
 		ConsistentRead: aws.Bool(true),
 	})
 	if err != nil {
-		return "", fmt.Errorf("get credential %q: %w", key, err)
+		return Result{}, fmt.Errorf("get credential %q: %w", key, err)
 	}
 	item := out.Item
 	if len(item) == 0 {
 		// The item doesn't exist: there's nothing to touch lastAccessedAt on.
-		return "", ErrNotFound
+		s.evictCachedPlaintext(key)
+		return Result{}, ErrNotFound
 	}
 
 	enabled, _, err := boolAttribute(key, item, "enabled")
 	if err != nil {
+		s.evictCachedPlaintext(key)
 		s.touch(ctx, key, "for a malformed item")
-		return "", err
+		return Result{}, err
 	}
 	var credential string
 	hasCredential := false
@@ -293,31 +398,41 @@ func (s *store) get(ctx context.Context, key string) (string, error) {
 		// A disabled item's credential isn't read, so its type doesn't matter.
 		credential, hasCredential, err = stringAttribute(key, item, "credential")
 		if err != nil {
+			s.evictCachedPlaintext(key)
 			s.touch(ctx, key, "for a malformed item")
-			return "", err
+			return Result{}, err
 		}
 	}
 	if !enabled || !hasCredential {
 		// Item is disabled or has no credential: record the access only.
+		s.evictCachedPlaintext(key)
 		s.touch(ctx, key, "for a disabled item or one without a credential")
-		return "", ErrNotFound
+		return Result{}, ErrNotFound
 	}
 
 	// Check the rest of the item before calling KMS, so a malformed item is
 	// reported as one.
 	req, err := s.buildRawDecryptRequest(key, item, credential)
 	if err != nil {
+		s.evictCachedPlaintext(key)
 		s.touch(ctx, key, "for a malformed item")
-		return "", err
+		return Result{}, err
 	}
 
 	// Decrypt before counting usage, so a credential that can't be decrypted
-	// isn't counted as used.
-	plaintext, err := s.decrypt(ctx, key, req)
-	if err != nil {
-		s.touch(ctx, key, "after a decryption failure")
-		return "", err
+	// isn't counted as used. A credential decrypted within the cache TTL, from
+	// the same keyVersion and ciphertext, isn't decrypted again.
+	plaintext, fromCache := s.cachedPlaintext(key, req.GetName(), credential)
+	if !fromCache {
+		plaintext, err = s.decrypt(ctx, key, req)
+		if err != nil {
+			s.evictCachedPlaintext(key)
+			s.touch(ctx, key, "after a decryption failure")
+			return Result{}, err
+		}
+		s.cachePlaintext(key, req.GetName(), credential, plaintext)
 	}
+	result := Result{Plaintext: plaintext, FromCache: fromCache}
 
 	// Item is enabled and has a credential: record the access and the use.
 	// The update is conditioned on the item still being enabled (which also
@@ -341,16 +456,79 @@ func (s *store) get(ctx context.Context, key string) (string, error) {
 		},
 	})
 	if err == nil {
-		return plaintext, nil
+		return result, nil
 	}
 	if isConditionalCheckFailure(err) {
 		// Disabled or deleted since the GetItem: treat it as a disabled item.
+		s.evictCachedPlaintext(key)
 		s.touch(ctx, key, "for an item disabled or deleted during the call")
-		return "", ErrNotFound
+		return Result{}, ErrNotFound
 	}
 	slog.WarnContext(ctx, "credential: failed to update usage, returning the credential anyway",
 		"key", key, "error", err)
-	return plaintext, nil
+	return result, nil
+}
+
+// cachedPlaintext returns the cached plaintext for key, and true, if the cache
+// is on and holds an unexpired entry decrypted from the same keyVersion and
+// credential as the item just read. An expired entry is dropped.
+func (s *store) cachedPlaintext(key, keyVersion, credential string) (string, bool) {
+	if s.decryptCacheTTL <= 0 {
+		return "", false
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	entry, ok := s.decryptCache[key]
+	if !ok {
+		return "", false
+	}
+	if entry.expired(readClocks()) {
+		delete(s.decryptCache, key)
+		return "", false
+	}
+	if entry.keyVersion != keyVersion || entry.credential != credential {
+		return "", false
+	}
+	return entry.plaintext, true
+}
+
+// cachePlaintext caches a credential just decrypted by KMS, replacing any entry
+// for key, if the cache is on. The entry expires decryptCacheTTL after this
+// decrypt, by both clocks (see clockReading); using it doesn't extend that.
+// Expired entries are dropped, so the cache holds at most one entry for each
+// key used within the TTL.
+func (s *store) cachePlaintext(key, keyVersion, credential, plaintext string) {
+	if s.decryptCacheTTL <= 0 {
+		return
+	}
+	now := readClocks()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for k, entry := range s.decryptCache {
+		if entry.expired(now) {
+			delete(s.decryptCache, k)
+		}
+	}
+	if s.decryptCache == nil {
+		s.decryptCache = make(map[string]cacheEntry)
+	}
+	s.decryptCache[key] = cacheEntry{
+		keyVersion: keyVersion,
+		credential: credential,
+		plaintext:  plaintext,
+		monoExpiry: now.mono + s.decryptCacheTTL,
+		wallExpiry: now.wall.Add(s.decryptCacheTTL),
+	}
+}
+
+// evictCachedPlaintext drops key's cache entry, if any.
+func (s *store) evictCachedPlaintext(key string) {
+	if s.decryptCacheTTL <= 0 {
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	delete(s.decryptCache, key)
 }
 
 // decryptItem checks and decrypts item's credential without touching the

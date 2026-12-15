@@ -276,6 +276,8 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("TABLE_NAME", testTable)
 	t.Setenv("GCP_SERVICE_ACCOUNT_KEY", testServiceAccountKey(t))
 	t.Setenv("ALLOWED_KMS_KEY_NAMES", testKMSKeyName)
+	// Optional: unset (empty) turns the decrypt cache off.
+	t.Setenv("DECRYPT_CACHE_TTL_SECONDS", "")
 }
 
 // testServiceAccountKey returns a syntactically valid service account key
@@ -452,8 +454,8 @@ func TestGetEnabledItemIsDecryptedAndUsageCounted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if got != testPlaintext {
-		t.Errorf("credential = %q, want %q", got, testPlaintext)
+	if want := (Result{Plaintext: testPlaintext}); got != want {
+		t.Errorf("result = %+v, want %+v", got, want)
 	}
 
 	if len(dyn.gets) != 1 {
@@ -607,8 +609,8 @@ func TestGetFailedUsageUpdateStillReturnsCredential(t *testing.T) {
 			dyn.updates = []response{{err: updateErr}}
 
 			got, err := s.get(context.Background(), testKey)
-			if err != nil || got != testPlaintext {
-				t.Fatalf("get = %q, %v; want %q, nil", got, err, testPlaintext)
+			if want := (Result{Plaintext: testPlaintext}); err != nil || got != want {
+				t.Fatalf("get = %+v, %v; want %+v, nil", got, err, want)
 			}
 			// Only the usage update ran: a failed usage update doesn't fall
 			// through to a lastAccessedAt update.
@@ -724,8 +726,8 @@ func TestGetAllowedKMSKeyVersionIsDecrypted(t *testing.T) {
 		"projects/p/locations/global/keyRings/r/cryptoKeys/other", testKMSKeyName)
 
 	got, err := s.get(context.Background(), testKey)
-	if err != nil || got != testPlaintext {
-		t.Fatalf("get = %q, %v; want %q, nil", got, err, testPlaintext)
+	if want := (Result{Plaintext: testPlaintext}); err != nil || got != want {
+		t.Fatalf("get = %+v, %v; want %+v, nil", got, err, want)
 	}
 	if name := k.requests[0].GetName(); name != keyVersion {
 		t.Errorf("RawDecrypt Name = %q, want %q", name, keyVersion)
@@ -988,5 +990,363 @@ func TestDecryptItemRequiresConfiguration(t *testing.T) {
 	_, err := DecryptItem(context.Background(), testKey, testItem())
 	if err == nil || !strings.Contains(err.Error(), "ALLOWED_KMS_KEY_NAMES") {
 		t.Fatalf("err = %v, want one naming ALLOWED_KMS_KEY_NAMES", err)
+	}
+}
+
+// --- decrypt cache -----------------------------------------------------------
+
+const testCacheTTL = 300 * time.Second
+
+// fakeClocks replaces readClocks for the test. Both clocks start at an
+// arbitrary point and move only when the test moves them.
+type fakeClocks struct {
+	now clockReading
+}
+
+func useFakeClocks(t *testing.T) *fakeClocks {
+	t.Helper()
+	c := &fakeClocks{now: clockReading{
+		mono: time.Hour,
+		wall: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC),
+	}}
+	old := readClocks
+	readClocks = func() clockReading { return c.now }
+	t.Cleanup(func() { readClocks = old })
+	return c
+}
+
+// advance moves both clocks by d, as ordinary elapsed time does.
+func (c *fakeClocks) advance(d time.Duration) {
+	c.now.mono += d
+	c.now.wall = c.now.wall.Add(d)
+}
+
+// newCachingTestStore returns a store over fakes with the decrypt cache on,
+// and fake clocks.
+func newCachingTestStore(t *testing.T, item map[string]types.AttributeValue) (*store, *fakeDynamo, *fakeKMS, *fakeClocks) {
+	t.Helper()
+	clocks := useFakeClocks(t)
+	s, dyn, k := newTestStore(t, item)
+	s.decryptCacheTTL = testCacheTTL
+	return s, dyn, k, clocks
+}
+
+// mustGet calls s.get and checks it returns want.
+func mustGet(t *testing.T, s *store, want Result) {
+	t.Helper()
+	got, err := s.get(context.Background(), testKey)
+	if err != nil || got != want {
+		t.Fatalf("get = %+v, %v; want %+v, nil", got, err, want)
+	}
+}
+
+var (
+	fromKMS   = Result{Plaintext: testPlaintext, FromCache: false}
+	fromCache = Result{Plaintext: testPlaintext, FromCache: true}
+)
+
+func assertKMSCalls(t *testing.T, k *fakeKMS, want int) {
+	t.Helper()
+	if len(k.requests) != want {
+		t.Fatalf("expected %d RawDecrypt calls, got %d", want, len(k.requests))
+	}
+}
+
+func TestGetCacheIsOffByDefault(t *testing.T) {
+	useFakeClocks(t)
+	s, _, k := newTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+	if len(s.decryptCache) != 0 {
+		t.Errorf("expected an empty cache with the cache off, got %d entries", len(s.decryptCache))
+	}
+}
+
+func TestGetCacheHitSkipsKMSButStillReadsItemAndCountsUsage(t *testing.T) {
+	s, dyn, k, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.advance(testCacheTTL - time.Second)
+	mustGet(t, s, fromCache)
+
+	assertKMSCalls(t, k, 1)
+	if len(dyn.gets) != 2 {
+		t.Fatalf("expected 2 GetItem calls, got %d", len(dyn.gets))
+	}
+	for _, in := range dyn.gets {
+		if in.ConsistentRead == nil || !*in.ConsistentRead {
+			t.Errorf("GetItem must be a consistent read even on a cache hit")
+		}
+	}
+	if len(dyn.updateIn) != 2 {
+		t.Fatalf("expected 2 UpdateItem calls, got %d", len(dyn.updateIn))
+	}
+	for _, in := range dyn.updateIn {
+		assertUsageUpdate(t, in)
+	}
+}
+
+func TestGetCacheEntryExpiresAtTTL(t *testing.T) {
+	s, _, k, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.advance(testCacheTTL)
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheHitDoesNotExtendExpiry(t *testing.T) {
+	s, _, k, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.advance(testCacheTTL / 2)
+	mustGet(t, s, fromCache)
+	clocks.advance(testCacheTTL / 2)
+	mustGet(t, s, fromKMS) // the TTL is counted from the KMS decrypt
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheEntryExpiresWhenOnlyTheWallClockPassesTTL(t *testing.T) {
+	// A suspend: the monotonic clock stops, the wall clock keeps going.
+	s, _, k, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.now.wall = clocks.now.wall.Add(testCacheTTL)
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheEntryExpiresWhenTheWallClockIsSetBack(t *testing.T) {
+	s, _, k, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.now.wall = clocks.now.wall.Add(-time.Hour)
+	clocks.now.mono += testCacheTTL
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheMissesWhenCredentialOrKeyVersionChanges(t *testing.T) {
+	otherCredential := base64.StdEncoding.EncodeToString(append(slices.Clone(testIV), bytes.Repeat([]byte("x"), 32)...))
+	for name, opt := range map[string]itemOption{
+		"credential":  withCredential(otherCredential),
+		"key-version": withKeyVersion(testKMSKeyName + "/cryptoKeyVersions/2"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+			mustGet(t, s, fromKMS)
+			dyn.item = testItem(opt)
+			mustGet(t, s, fromKMS)
+			assertKMSCalls(t, k, 2)
+			// The new ciphertext's entry replaced the old one.
+			mustGet(t, s, fromCache)
+			assertKMSCalls(t, k, 2)
+		})
+	}
+}
+
+func TestGetCacheEntryIsDroppedWhenItemCantBeReturned(t *testing.T) {
+	for name, tc := range map[string]struct {
+		item    map[string]types.AttributeValue
+		wantErr error
+	}{
+		"missing":              {nil, ErrNotFound},
+		"disabled":             {testItem(disabled()), ErrNotFound},
+		"no-credential":        {testItem(without("credential")), ErrNotFound},
+		"malformed-enabled":    {testItem(with("enabled", &types.AttributeValueMemberS{Value: "true"})), ErrDecryption},
+		"malformed-format":     {testItem(withFormatVersion("2")), ErrDecryption},
+		"disallowed-key":       {testItem(withKeyVersion("projects/p/locations/global/keyRings/r/cryptoKeys/other/cryptoKeyVersions/1")), ErrDecryption},
+		"malformed-ciphertext": {testItem(withCredential("not base64!")), ErrDecryption},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+			mustGet(t, s, fromKMS)
+			dyn.item = tc.item
+			got, err := s.get(context.Background(), testKey)
+			if !errors.Is(err, tc.wantErr) || got != (Result{}) {
+				t.Fatalf("get = %+v, %v; want a zero Result and %v", got, err, tc.wantErr)
+			}
+			// Restoring the item calls KMS again.
+			dyn.item = testItem()
+			mustGet(t, s, fromKMS)
+			assertKMSCalls(t, k, 2)
+		})
+	}
+}
+
+func TestGetCacheEntryIsDroppedAfterDecryptionFailure(t *testing.T) {
+	s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	// A changed ciphertext misses the cache, and its decryption fails.
+	dyn.item = testItem(withKeyVersion(testKMSKeyName + "/cryptoKeyVersions/2"))
+	k.resp, k.err = nil, status.Error(codes.InvalidArgument, "Decryption failed")
+	got, err := s.get(context.Background(), testKey)
+	if status.Code(err) != codes.InvalidArgument || got != (Result{}) {
+		t.Fatalf("get = %+v, %v; want a zero Result and the KMS error", got, err)
+	}
+
+	// The original item's entry is gone too.
+	dyn.item = testItem()
+	k.resp, k.err = decryptResponse([]byte(testPlaintext)), nil
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 3)
+}
+
+func TestGetCacheIgnoresBadDecryptResponse(t *testing.T) {
+	s, _, k, _ := newCachingTestStore(t, testItem())
+
+	resp := decryptResponse([]byte(testPlaintext))
+	resp.VerifiedCiphertextCrc32C = false
+	k.resp = resp
+	if _, err := s.get(context.Background(), testKey); !errors.Is(err, ErrDecryption) {
+		t.Fatalf("err = %v, want ErrDecryption", err)
+	}
+	if len(s.decryptCache) != 0 {
+		t.Fatalf("a failed decryption must not be cached, got %d entries", len(s.decryptCache))
+	}
+
+	k.resp = decryptResponse([]byte(testPlaintext))
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheEntryIsDroppedWhenItemIsDisabledDuringTheCall(t *testing.T) {
+	s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	// The cache hit's usage update finds the item disabled.
+	dyn.updates = []response{{}, {err: errConditionalCheckFailed}}
+	got, err := s.get(context.Background(), testKey)
+	if !errors.Is(err, ErrNotFound) || got != (Result{}) {
+		t.Fatalf("get = %+v, %v; want a zero Result and ErrNotFound", got, err)
+	}
+	assertKMSCalls(t, k, 1)
+
+	mustGet(t, s, fromKMS)
+	assertKMSCalls(t, k, 2)
+}
+
+func TestGetCacheHitIsReturnedWhenUsageUpdateFails(t *testing.T) {
+	logs := captureLogs(t)
+	s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	dyn.updates = []response{{}, {err: errThrottled}}
+	mustGet(t, s, fromCache)
+	assertKMSCalls(t, k, 1)
+	if out := logs.String(); !strings.Contains(out, "failed to update usage") {
+		t.Errorf("expected a usage warning, got logs:\n%s", out)
+	}
+}
+
+func TestGetCacheEntriesArePerKeyAndPerStore(t *testing.T) {
+	const otherKey = "5b0bd2a4-1d0e-4f43-9a51-9f1cbbd7e2a1"
+	s, dyn, k, _ := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	dyn.item = testItem(with("key", &types.AttributeValueMemberS{Value: otherKey}))
+	if got, err := s.get(context.Background(), otherKey); err != nil || got != fromKMS {
+		t.Fatalf("get(otherKey) = %+v, %v; want %+v, nil", got, err, fromKMS)
+	}
+	assertKMSCalls(t, k, 2)
+	if len(s.decryptCache) != 2 {
+		t.Fatalf("expected 2 cache entries, got %d", len(s.decryptCache))
+	}
+
+	other, _, otherKMS := newTestStore(t, testItem())
+	other.decryptCacheTTL = testCacheTTL
+	mustGet(t, other, fromKMS)
+	assertKMSCalls(t, otherKMS, 1)
+}
+
+func TestGetCacheInsertDropsExpiredEntries(t *testing.T) {
+	const otherKey = "5b0bd2a4-1d0e-4f43-9a51-9f1cbbd7e2a1"
+	s, dyn, _, clocks := newCachingTestStore(t, testItem())
+
+	mustGet(t, s, fromKMS)
+	clocks.now.wall = clocks.now.wall.Add(testCacheTTL) // expired by the wall clock alone
+	dyn.item = testItem(with("key", &types.AttributeValueMemberS{Value: otherKey}))
+	if _, err := s.get(context.Background(), otherKey); err != nil {
+		t.Fatalf("get(otherKey): %v", err)
+	}
+	if _, ok := s.decryptCache[testKey]; ok || len(s.decryptCache) != 1 {
+		t.Fatalf("expected only otherKey's entry, got %d entries", len(s.decryptCache))
+	}
+}
+
+func TestDecryptItemNeitherUsesNorFillsTheCache(t *testing.T) {
+	s, _, k, _ := newCachingTestStore(t, testItem())
+
+	for range 2 {
+		got, err := s.decryptItem(context.Background(), testKey, testItem())
+		if err != nil || got != testPlaintext {
+			t.Fatalf("decryptItem = %q, %v; want %q, nil", got, err, testPlaintext)
+		}
+	}
+	assertKMSCalls(t, k, 2)
+	if len(s.decryptCache) != 0 {
+		t.Fatalf("decryptItem must not fill the cache, got %d entries", len(s.decryptCache))
+	}
+
+	mustGet(t, s, fromKMS)
+	if _, err := s.decryptItem(context.Background(), testKey, testItem()); err != nil {
+		t.Fatalf("decryptItem: %v", err)
+	}
+	assertKMSCalls(t, k, 4)
+}
+
+func TestParseDecryptCacheTTL(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"":      0,
+		"300":   300 * time.Second,
+		" 60 ":  60 * time.Second,
+		"0.5":   500 * time.Millisecond,
+		"600":   600 * time.Second,
+		"1e-12": time.Nanosecond,
+	} {
+		got, err := parseDecryptCacheTTL(value)
+		if err != nil || got != want {
+			t.Errorf("parseDecryptCacheTTL(%q) = %v, %v; want %v, nil", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"0", "-1", "600.001", "601", "NaN", "Inf", "+Inf", "-Inf", "5m", "abc", " "} {
+		if _, err := parseDecryptCacheTTL(value); err == nil || !strings.Contains(err.Error(), "DECRYPT_CACHE_TTL_SECONDS") {
+			t.Errorf("parseDecryptCacheTTL(%q) err = %v, want one naming DECRYPT_CACHE_TTL_SECONDS", value, err)
+		}
+	}
+}
+
+func TestNewStoreReadsDecryptCacheTTL(t *testing.T) {
+	setValidEnv(t)
+	s, err := newStore(context.Background())
+	if err != nil || s.decryptCacheTTL != 0 {
+		t.Fatalf("newStore with DECRYPT_CACHE_TTL_SECONDS unset = TTL %v, %v; want 0, nil", s.decryptCacheTTL, err)
+	}
+
+	t.Setenv("DECRYPT_CACHE_TTL_SECONDS", "300")
+	s, err = newStore(context.Background())
+	if err != nil || s.decryptCacheTTL != 300*time.Second {
+		t.Fatalf("newStore = TTL %v, %v; want 5m0s, nil", s.decryptCacheTTL, err)
+	}
+
+	t.Setenv("DECRYPT_CACHE_TTL_SECONDS", "601")
+	if _, err := newStore(context.Background()); err == nil || !strings.Contains(err.Error(), "DECRYPT_CACHE_TTL_SECONDS") {
+		t.Fatalf("err = %v, want one naming DECRYPT_CACHE_TTL_SECONDS", err)
+	}
+}
+
+func TestReadClocksSeparatesMonotonicAndWallClock(t *testing.T) {
+	a := readClocks()
+	b := readClocks()
+	if b.mono < a.mono {
+		t.Errorf("monotonic clock went back: %v then %v", a.mono, b.mono)
+	}
+	if a.wall != a.wall.Round(0) {
+		t.Errorf("wall reading must not carry a monotonic reading: %v", a.wall)
 	}
 }

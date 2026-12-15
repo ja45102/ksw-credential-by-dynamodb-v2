@@ -29,7 +29,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	plaintext, err := credential.Get(ctx, "<uuid v4 string>")
+	res, err := credential.Get(ctx, "<uuid v4 string>")
 	switch {
 	case errors.Is(err, credential.ErrNotFound):
 		log.Fatal("no such credential, or it's disabled")
@@ -39,17 +39,25 @@ func main() {
 		log.Fatal(err) // DynamoDB or Cloud KMS error
 	}
 
-	fmt.Printf("credential=%s\n", plaintext)
+	fmt.Printf("credential=%s from_cache=%t\n", res.Plaintext, res.FromCache)
 }
 ```
 
 `credential.Get` builds its DynamoDB and Cloud KMS clients once, on the first successful call, from the
 environment variables below. A failed build is cached for 30 seconds before a later call retries it.
 
+`Get` returns a `credential.Result`:
+
+- `Plaintext` is the decrypted credential. It's empty whenever `Get` returns an error.
+- `FromCache` is `true` only when `Plaintext` was taken from the decrypt cache without calling Cloud KMS (see
+  "Caching decrypted credentials" below). It's `false` when KMS decrypted the credential, whenever the cache is
+  off, and whenever `Get` returns an error.
+
 ## Configuration
 
-`credential.Get` requires these environment variables to be set explicitly, and returns an error, without
-building any client, if any of them is missing or invalid:
+`credential.Get` requires these environment variables to be set explicitly (except the optional
+`DECRYPT_CACHE_TTL_SECONDS`), and returns an error, without building any client, if any of them is missing or
+invalid:
 
 | variable | meaning |
 |---|---|
@@ -59,6 +67,7 @@ building any client, if any of them is missing or invalid:
 | `TABLE_NAME` | DynamoDB table to read from. |
 | `GCP_SERVICE_ACCOUNT_KEY` | The Google Cloud service account key JSON itself (the key file's contents), not a file path. |
 | `ALLOWED_KMS_KEY_NAMES` | Comma-separated CryptoKey resource names whose versions may decrypt credentials. See "Restricting the KMS keys" below. |
+| `DECRYPT_CACHE_TTL_SECONDS` | Optional. Unset or empty (the default) turns the decrypt cache off. See "Caching decrypted credentials" below. |
 
 - The service account needs `cloudkms.cryptoKeyVersions.useToDecrypt` (for example, through the
   `roles/cloudkms.cryptoKeyDecrypter` role) on the key.
@@ -97,6 +106,59 @@ building any client, if any of them is missing or invalid:
 - `usageCounter` can overcount. If the response to the usage update is lost, the AWS SDK retries the update, and
   the retry counts the use again. If the item is disabled between the two attempts, `Get` returns
   `ErrNotFound` although the use was counted.
+
+## Upgrading from 1.1.x
+
+From 1.2.0, `Get` returns a `credential.Result` instead of the plaintext string. Every caller must change:
+
+```go
+// 1.1.x
+plaintext, err := credential.Get(ctx, key)
+// 1.2.0 and later
+res, err := credential.Get(ctx, key)
+plaintext := res.Plaintext
+```
+
+The errors are unchanged. `DecryptItem` still returns `(string, error)`.
+
+## Caching decrypted credentials
+
+`DECRYPT_CACHE_TTL_SECONDS` is optional, and the cache is off when it's unset or empty. When it's set, `Get` keeps
+each credential it decrypts in the process's memory and reuses it instead of calling Cloud KMS again, for up to
+that many seconds after the KMS decrypt. This removes most KMS calls. A credential taken from the cache is
+returned with `FromCache` set to `true`.
+
+- It must be a number of seconds greater than 0 and at most 600 (10 minutes), for example `300` or `90.5`. Any
+  other value makes `Get` return an error, as for the other environment variables.
+- The cache is held only in the process's memory. It's never shared with other processes, and never written to
+  disk or any other store. Each process calls KMS for its own first use of a credential.
+- Every call still reads the item with a strongly consistent read, checks it (including `ALLOWED_KMS_KEY_NAMES`),
+  and updates `lastAccessedAt`, `lastUsedAt` and `usageCounter` as without the cache. The cached value is used
+  only while the item's `keyVersion` and `credential` are unchanged.
+- **Takes effect on the next call:** disabling or deleting the item, and replacing or re-encrypting its credential.
+  A disabled, deleted or malformed item, or a failed decryption, also drops the cached value, so re-enabling an
+  item normally calls KMS again. A KMS decrypt that another call started before the value was dropped can still
+  cache its result when it succeeds. That value is used only while the item's `keyVersion` and `credential` are
+  unchanged, and it expires the TTL after that decrypt, like any other cached value.
+- **Takes up to `DECRYPT_CACHE_TTL_SECONDS` to take effect:** disabling or destroying the KMS key version (or its
+  key), and revoking the service account's decrypt permission. A process that decrypted the credential less than
+  the TTL ago keeps returning it until its cached value expires. Using a cached value doesn't extend its lifetime:
+  it always expires the TTL after the KMS decrypt. To cut a credential off at once, disable the item.
+- The lifetime is measured with both the monotonic clock and the system (wall) clock, and a cached value expires
+  as soon as either says the TTL has passed. The monotonic clock stops while the machine is suspended, and the
+  wall clock can be set back, so neither alone could guarantee the limit. Time the machine spends suspended
+  counts, and setting the clock back doesn't extend the lifetime. Setting the clock forward can only make values
+  expire early.
+- A paused VM is the exception. Both of its clocks can stop during the pause, and its wall clock stays behind
+  after it resumes until it's resynced (for example, by NTP or the guest agent). Until then, a cached value can
+  outlive the TTL by up to the length of the pause.
+- A call that uses a cached value makes no KMS call, so it can't return a KMS error. Only successful decryptions
+  are cached. Two calls that miss the cache at the same time may both call KMS.
+- An expired value isn't removed when it expires, only when the cache is next used for it: when `Get` next looks
+  up that key, or when a later KMS decrypt (of any key) drops all expired values. Until then the plaintext stays
+  in the process's memory, so a process that stops calling `Get` keeps it indefinitely. An expired value is never
+  returned.
+- `DecryptItem` always calls KMS. It neither uses nor fills the cache.
 
 ## Item format (`encryptionFormatVersion` 1)
 
